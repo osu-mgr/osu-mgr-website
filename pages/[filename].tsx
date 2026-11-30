@@ -25,8 +25,8 @@ export const getStaticProps = async ({ params }) => {
   // LDCR-* IDs are landing pages: open the search modal for that ID.
   if (/^LDCR-[^/]+$/i.test(filename)) {
     // Passed through as-is: the modal resolves the record type itself and
-    // shows a section half's or core sample's parent section (IDs of cores, sections and rock
-    // samples can also end in a digit plus a letter, so no pattern is safe).
+    // shows the parent of a section half, core sample or rock subsample (IDs of cores, sections
+    // and rock samples can also end in a digit plus a letter, so no pattern is safe).
     const osuId = filename;
     return {
       redirect: {

@@ -1,6 +1,7 @@
 import _ from 'lodash';
 import numeral from 'numeral';
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from 'next/router';
 import { useQuery, useQueries } from '@tanstack/react-query';
 import useLocalStorage from '../hooks/useLocalStorage';
@@ -9,10 +10,11 @@ import { useInView } from 'react-hook-inview';
 import { Section } from "../util/section";
 import { Container } from "../util/container";
 import { ItemsCount } from '../util/items-count';
+import { ItemType } from '../util/items';
 import { CollectionMapThumbnail } from '../util/collection-map-thumbnail';
 import { Icon } from "../util/icon";
 import { LandingPage } from "./landing-page";
-import { r2rCruiseLinks, getCollectionLabel, hasFileTypeLabel, getFileTypeLabel, getDiveMethodLabel, formatDate, formatTime, formatNumber, formatField, isPlaceholder, shown, SHOW_PUBLICATIONS } from '../search/search-data';
+import { getCollectionLabel, getFileTypeLabel, getDiveMethodLabel, formatDate, formatTime, formatNumber, formatField, isPlaceholder, shown, SHOW_PUBLICATIONS } from '../search/search-data';
 import { FileTypesFilterDropdown } from '../search/file-types-filter';
 import { RelatedFileTypesFilterDropdown } from '../search/related-file-types-filter';
 import { RvNameFilterDropdown } from '../search/rv-name-filter';
@@ -21,10 +23,12 @@ import { TextureFilterDropdown } from '../search/texture-filter';
 import { CollectionFilterDropdown } from '../search/collection-filter';
 import { DownloadFilesButton } from '../search/download-files-button';
 import { DownloadRowsButton } from '../search/download-rows-button';
-import { FilterPanel } from '../search/filter-panel';
+import { FilterPanel, countActiveFilters } from '../search/filter-panel';
 import type { Area } from '../search/map-points';
 import type { AreaRequest } from '../search/search-map';
 import { DataIssueBadges } from '../search/data-issues';
+import { IgsnBadges } from '../search/igsn-links';
+import { CountLink, FileCounts, RelatedFileCounts } from '../search/file-counts';
 import { DateTimeCell } from '../search/date-time-cell';
 import { IdColumnFilterDropdown, getLinkLabel } from '../search/id-column-filter';
 import { AreaColumnFilter } from '../search/area-column-filter';
@@ -54,11 +58,12 @@ const SearchTab: React.FC<{
   label: string;
   isActive: boolean;
   onClick: () => void;
-  type: string;
+  // Doc types counted in the badge; must match the types the tab lists.
+  types: ItemType[];
   searchString?: string;
   filters?: any;
   filterLogic?: any;
-}> = ({ label, isActive, onClick, type, searchString, filters, filterLogic }) => {
+}> = ({ label, isActive, onClick, types, searchString, filters, filterLogic }) => {
   return (
     <div
       className={`tab tab-lg tab-bordered px-0 ${isActive ? 'tab-active text-primary' : ''}`}
@@ -68,7 +73,7 @@ const SearchTab: React.FC<{
       <span className={`badge badge-md mx-2 ${isActive ? 'badge-primary' : 'badge-outline'}`}>
         <ItemsCount
           searchString={searchString}
-          types={[type]}
+          types={types}
           filters={filters}
           filterLogic={filterLogic}
           singularLabel=""
@@ -99,7 +104,7 @@ export const Search: React.FC<{ data: any }> = ({
       rvNames: [], // Array of selected RV names
       institutions: [], // Array of selected institutions
       dataIssues: [], // 'errors' | 'warnings' (dev deployments only)
-      links: [], // 'r2r' | 'publication'
+      links: [], // 'r2r' | 'igsn' | 'publication'
       collections: [], // collection codes: 'MGG' | 'ACC' | 'NOAA' | 'ODC'
     },
     filterLogic: {
@@ -115,9 +120,17 @@ export const Search: React.FC<{ data: any }> = ({
   const [searchString, setSearchString] = useState(search.searchString || '');
   const [expandedRawData, setExpandedRawData] = useState<Set<string>>(new Set());
   const [showFilters, setShowFilters] = useState(true);
+  // Collapsed to start with below Tailwind's lg breakpoint (where the header
+  // switches to its mobile layout), in the page and the full screen map alike.
+  // Set after hydration, as the server can't know the width, but before paint.
+  useLayoutEffect(() => {
+    if (window.matchMedia('(max-width: 1023px)').matches) setShowFilters(false);
+  }, []);
   const [hasProcessedUrlParam, setHasProcessedUrlParam] = useState(false);
   const [showLandingModal, setShowLandingModal] = useState(false);
   const [osuId, setOsuId] = useState<string>('');
+  // Modal tab to open the record on (a count in a results row); Details if unset.
+  const [osuTab, setOsuTab] = useState<string | undefined>();
   const [currentDoc, setCurrentDoc] = useState<any>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   // The type tabs give way to a menu when they don't fit on one line. They
@@ -148,6 +161,12 @@ export const Search: React.FC<{ data: any }> = ({
   }, []);
   // Maps tab: plots the current search instead of listing one record type.
   const [showMap, setShowMap] = useLocalStorage('search-show-map', false);
+  // The Maps tab opened in a full screen modal with the filter panel beside it.
+  // The map is only mounted in one place at a time, so the tab holds a
+  // placeholder while the modal is open. Leaving the Maps tab (e.g. from a
+  // filter icon in a landing page) closes it.
+  const [mapFullscreen, setMapFullscreen] = useState(false);
+  useEffect(() => { if (!showMap) setMapFullscreen(false); }, [showMap]);
   // On the Maps tab the filter panel counts what the map plots: its enabled layers,
   // only records with coordinates. Panel edits write back filters only, so the
   // list tab's types are kept for when the user leaves the map.
@@ -255,17 +274,27 @@ export const Search: React.FC<{ data: any }> = ({
     });
   };
 
-  const openLandingModal = (osuid: string) => {
+  const openLandingModal = (osuid: string, tab?: string) => {
     setOsuId(osuid);
+    setOsuTab(tab);
     setShowLandingModal(true);
     setHasProcessedUrlParam(true);
     // Update URL with osu parameter
     router.push(`/search?osu=${encodeURIComponent(osuid)}`, undefined, { shallow: true });
   };
 
+  // Escape closes the full screen map, unless a landing page modal is over it.
+  useEffect(() => {
+    if (!mapFullscreen || showLandingModal) return;
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') setMapFullscreen(false); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mapFullscreen, showLandingModal]);
+
   const closeLandingModal = () => {
     setShowLandingModal(false);
     setOsuId('');
+    setOsuTab(undefined);
     // Remove osu parameter from URL
     router.push('/search', undefined, { shallow: true });
   };
@@ -548,7 +577,7 @@ export const Search: React.FC<{ data: any }> = ({
       else if (router.query.osu) {
         const osuParam = Array.isArray(router.query.osu) ? router.query.osu[0] : router.query.osu;
         if (osuParam) {
-          // Used as-is; LandingPage redirects a section half or core sample to its parent section.
+          // Used as-is; LandingPage redirects a section half, core sample or rock subsample to its parent.
           const resolvedId = osuParam;
           console.log('Processing LDCR URL parameter:', resolvedId);
           setOsuId(resolvedId);
@@ -609,32 +638,6 @@ export const Search: React.FC<{ data: any }> = ({
     );
   };
 
-  const renderRelatedFileCounts = (source: any) => {
-    const allRelated = [
-      ...(source._parentFiles || []),
-      ...(source._childFiles || []),
-    ].filter((f: any) => hasFileTypeLabel(f.type));
-
-    if (allRelated.length === 0) {
-      return <span className="text-gray-500 text-sm">No files</span>;
-    }
-
-    const counts: { [key: string]: number } = {};
-    allRelated.forEach((f: any) => {
-      counts[f.type] = (counts[f.type] || 0) + 1;
-    });
-
-    return (
-      <div className="flex flex-col gap-1">
-        {Object.entries(counts).map(([fileType, count]) => (
-          <div key={fileType} className="text-sm">
-            <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-          </div>
-        ))}
-      </div>
-    );
-  };
-
   // After a text search, if the current tab has no results, jump to the first tab
   // that does (e.g. a citation search from Cores lands on Cruises). Counts share ItemsCount's query keys, so the tab badges
   // and this check fetch once. Runs once per search string so the user can still
@@ -645,7 +648,7 @@ export const Search: React.FC<{ data: any }> = ({
   ], [viewRawData]);
   const tabCounts = useQueries({
     queries: tabTypes.map(types => {
-      const countTypes = [types[0]];
+      const countTypes = types;
       return {
         queryKey: ['itemsCount', countTypes, search.searchString, undefined, search.filters, search.filterLogic],
         queryFn: async () => {
@@ -697,32 +700,72 @@ export const Search: React.FC<{ data: any }> = ({
     }
   });
 
+  // The filter panel, in the sidebar or beside the full screen map. Collapsed,
+  // it's a tab before the Maps tab instead.
+  const filterPanel = (
+    <FilterPanel
+      search={filterSearch}
+      setSearch={setFilterSearch}
+      onToggle={() => setShowFilters(false)}
+      onEditArea={editArea}
+    />
+  );
+  const filtersTab = !showFilters && (<>
+    <div
+      className="tab tab-lg tab-bordered text-primary px-0"
+      onClick={() => setShowFilters(true)}
+      title="Show filters panel"
+    >
+      <Icon name="LuFilter" size="xs" className="mr-1" />
+      <b>Filters</b>
+      <span className="badge bg-white text-primary ml-1 font-bold">{countActiveFilters(search.filters)}</span>
+    </div>
+    <div className="tab tab-lg tab-bordered px-2"></div>
+  </>);
+  // The text search and its clear button: above the results, and beside the
+  // Maps tab in the full screen map.
+  const searchField = (<>
+    <SearchInputWithSuggestions
+      placeholder="Search LDCR Collections by ID, text, DOI or citation..." className="flex-grow"
+      value={searchString}
+      onChange={(value) => {
+        setSearchString(value);
+        debouncedSetSearch(value);
+      }}
+      onCommit={(value) => {
+        debouncedSetSearch(value);
+        debouncedSetSearch.flush();
+      }}
+    />
+    <button className="btn btn-secondary btn-square"
+      onClick={() => {
+        setSearchString('');
+        setSearch(prevSearch => ({ ...prevSearch, searchString: '' }));
+      }}
+    >
+      <Icon name="BiX" />
+    </button>
+  </>);
+  const searchMap = (
+    <SearchMap
+      search={search}
+      onSelect={(osuid) => openLandingModal(osuid)}
+      onLayersChange={setMapLayers}
+      onAreaChange={setArea}
+      areaRequest={areaRequest}
+      onRequestArea={() => setAreaRequest({})}
+      fullscreen={mapFullscreen}
+      onToggleFullscreen={() => setMapFullscreen(!mapFullscreen)}
+    />
+  );
+
   return (
     <Section>
       <Container className="my-4 prose max-w-none" width="custom">
         <h3>Search LDCR Collections</h3>
         <div className="form-control">
           <div className="input-group flex">
-            <SearchInputWithSuggestions
-              placeholder="Search LDCR Collections by ID, text, DOI or citation..." className="flex-grow"
-              value={searchString}
-              onChange={(value) => {
-                setSearchString(value);
-                debouncedSetSearch(value);
-              }}
-              onCommit={(value) => {
-                debouncedSetSearch(value);
-                debouncedSetSearch.flush();
-              }}
-            />
-            <button className="btn btn-secondary btn-square"
-              onClick={() => {
-                setSearchString('');
-                setSearch(prevSearch => ({ ...prevSearch, searchString: '' }));
-              }}
-            >
-              <Icon name="BiX" />
-            </button>
+            {searchField}
             <DownloadRowsButton
               search={search}
               searchString={searchString}
@@ -735,37 +778,11 @@ export const Search: React.FC<{ data: any }> = ({
         </div>
         <div className="flex gap-4 mt-4">
           {/* Left Sidebar - Filters and Active Filters */}
-          <div className={`${showFilters ? 'w-[320px]' : 'w-auto'} flex-shrink-0 flex flex-col gap-4 overflow-y-auto h-[calc(100vh-25rem)]`}>
-            {/* Filter Panel - conditionally shown */}
-            {showFilters && (
-              <FilterPanel
-                search={filterSearch}
-                setSearch={setFilterSearch}
-                onToggle={() => setShowFilters(false)}
-                onEditArea={editArea}
-              />
-            )}
-
-            {/* Show Filters Button - shown when filters are hidden */}
-            {!showFilters && (
-              <button
-                className="btn btn-primary btn-sm flex flex-col gap-1 h-auto py-2 px-2"
-                onClick={() => setShowFilters(true)}
-                title="Show filters panel"
-              >
-                <Icon name="LuFilter" size="xs" />
-                <span className="badge bg-white text-primary font-bold min-h-0 h-auto">
-                  {[
-                    (search.filters?.fileTypes || []).length > 0,
-                    (search.filters?.methods || []).length > 0,
-                    (search.filters?.materialTypes || []).length > 0,
-                    (search.filters?.rvNames || []).length > 0,
-                    (search.filters?.dataIssues || []).length > 0
-                  ].filter(Boolean).length}
-                </span>
-              </button>
-            )}
-          </div>
+          {showFilters && (
+            <div className="w-[320px] flex-shrink-0 flex flex-col gap-4 overflow-y-auto h-[calc(100vh-25rem)]">
+              {filterPanel}
+            </div>
+          )}
 
           {/* Main Content Area */}
           <div className="flex-1 overflow-hidden flex flex-col h-[calc(100vh-25rem)]">
@@ -778,6 +795,7 @@ export const Search: React.FC<{ data: any }> = ({
             aria-hidden={tabsOverflow}
             className={`tabs flex-nowrap overflow-hidden whitespace-nowrap [&>*]:shrink-0 min-w-full px-0 ${tabsOverflow ? 'h-0 invisible' : ''}`}
           >
+            {filtersTab}
             <div
               className={`tab tab-lg tab-bordered px-0 ${showMap ? 'tab-active text-primary' : ''}`}
               onClick={() => setShowMap(true)}
@@ -790,7 +808,7 @@ export const Search: React.FC<{ data: any }> = ({
               label="Cruises"
               isActive={!showMap && search.types.includes('cruise')}
               onClick={() => { setShowMap(false); setSearch({ ...search, types: ['cruise'] }); }}
-              type="cruise"
+              types={['cruise']}
               searchString={search.searchString}
               filters={search.filters}
               filterLogic={search.filterLogic}
@@ -800,7 +818,7 @@ export const Search: React.FC<{ data: any }> = ({
               label="Cores"
               isActive={!showMap && search.types.includes('core')}
               onClick={() => { setShowMap(false); setSearch({ ...search, types: ['core'] }); }}
-              type="core"
+              types={['core']}
               searchString={search.searchString}
               filters={search.filters}
               filterLogic={search.filterLogic}
@@ -810,7 +828,7 @@ export const Search: React.FC<{ data: any }> = ({
               label="Sections"
               isActive={!showMap && search.types.includes('section')}
               onClick={() => { setShowMap(false); setSearch({ ...search, types: ['section'] }); }}
-              type="section"
+              types={['section']}
               searchString={search.searchString}
               filters={search.filters}
               filterLogic={search.filterLogic}
@@ -822,7 +840,7 @@ export const Search: React.FC<{ data: any }> = ({
                   label="Section Halves"
                   isActive={!showMap && search.types.includes('sectionHalf')}
                   onClick={() => { setShowMap(false); setSearch({ ...search, types: ['sectionHalf'] }); }}
-                  type="sectionHalf"
+                  types={['sectionHalf']}
                   searchString={search.searchString}
                   filters={search.filters}
                   filterLogic={search.filterLogic}
@@ -834,7 +852,7 @@ export const Search: React.FC<{ data: any }> = ({
               label="Dredges/Dives"
               isActive={!showMap && search.types.includes('dive')}
               onClick={() => { setShowMap(false); setSearch({ ...search, types: ['dive'] }); }}
-              type="dive"
+              types={['dive']}
               searchString={search.searchString}
               filters={search.filters}
               filterLogic={search.filterLogic}
@@ -844,7 +862,7 @@ export const Search: React.FC<{ data: any }> = ({
               label="Rocks"
               isActive={!showMap && search.types.includes('diveSample')}
               onClick={() => { setShowMap(false); setSearch({ ...search, types: ['diveSample'] }); }}
-              type="diveSample"
+              types={['diveSample']}
               searchString={search.searchString}
               filters={search.filters}
               filterLogic={search.filterLogic}
@@ -856,7 +874,7 @@ export const Search: React.FC<{ data: any }> = ({
                   label="Orphans"
                   isActive={!showMap && search.types.includes('file')}
                   onClick={() => { setShowMap(false); setSearch({ ...search, types: ['file', 'location'] }); }}
-                  type="file"
+                  types={['file', 'location']}
                   searchString={search.searchString}
                   filters={search.filters}
                   filterLogic={search.filterLogic}
@@ -867,7 +885,8 @@ export const Search: React.FC<{ data: any }> = ({
           </div>
 
           {/* Menu - shown when the tabs don't fit */}
-          <div className={`${tabsOverflow ? '' : 'hidden'} relative tabs min-w-full px-0`}>
+          <div className={`${tabsOverflow ? '' : 'hidden'} relative tabs flex-nowrap min-w-full px-0`}>
+            {filtersTab}
             <button
               className="tab tab-lg tab-bordered tab-active text-primary justify-between no-animation px-0"
               onClick={() => setIsMenuOpen(!isMenuOpen)}
@@ -1077,16 +1096,15 @@ export const Search: React.FC<{ data: any }> = ({
           </div>
         </div>
           <div className="flex-1 overflow-auto">
-          {showMap ? (
-            <SearchMap
-              search={search}
-              onSelect={openLandingModal}
-              onLayersChange={setMapLayers}
-              onAreaChange={setArea}
-              areaRequest={areaRequest}
-              onRequestArea={() => setAreaRequest({})}
-            />
-          ) : (<>
+          {showMap ? (mapFullscreen ? (
+            <div className="h-full flex flex-col items-center justify-center gap-2 rounded border border-base-300 bg-base-200 text-sm text-gray-500 not-prose">
+              The map is open full screen
+              <button className="btn btn-xs btn-outline gap-1" onClick={() => setMapFullscreen(false)}>
+                <Icon name="LuMinimize2" size="xxs" />
+                Exit full screen
+              </button>
+            </div>
+          ) : searchMap) : (<>
           {search.types.includes('cruise') &&
             <table className="table table-compact w-full mt-0">
               <thead className="sticky top-0 z-10 bg-base-100">
@@ -1155,17 +1173,18 @@ export const Search: React.FC<{ data: any }> = ({
                       <td className="align-top">
                         <b>{match._source._osuid}</b>
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                        {match._source._coreOSUIDs?.length > 0 && <><br/><b>Cores:</b> {numeral(match._source._coreOSUIDs.length).format(0)}</>}
-                        {match._source._diveOSUIDs?.length > 0 && <><br/><b>Dredges/Dives:</b> {numeral(match._source._diveOSUIDs.length).format(0)}</>}
-                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                        {match._source._coreOSUIDs?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'cores')}><b>Cores:</b> {numeral(match._source._coreOSUIDs.length).format(0)}</CountLink></>}
+                        {match._source._diveOSUIDs?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'dives')}><b>Dredges/Dives:</b> {numeral(match._source._diveOSUIDs.length).format(0)}</CountLink></>}
+                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <td className="align-top">
                         {shown(match._source.rvName)}
-                        {r2rCruiseLinks[match._source._osuid] && (
+                        {match._source.r2rLinks?.length > 0 && (
                           <div className="mt-1 flex flex-row flex-wrap gap-1">
-                            {r2rCruiseLinks[match._source._osuid].map((link: string, idx: number) => (
+                            {match._source.r2rLinks.map((link: string, idx: number) => (
                               <a
                                 key={idx}
                                 href={link}
@@ -1190,58 +1209,10 @@ export const Search: React.FC<{ data: any }> = ({
                         <CollectionMapThumbnail locations={match._source._locations} />
                       </td>
                       <td className="align-top">
-                        {(() => {
-                          const files = match._source._files || [];
-                          const moratoriumFiles = match._source._moratorium_files || [];
-
-                          if (files.length === 0 && moratoriumFiles.length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          // Group files by type and count them
-                          const fileTypeCounts: { [key: string]: number } = {};
-                          const moratoriumFileCounts: { [key: string]: number } = {};
-
-                          files.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          moratoriumFiles.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          const displayableFiles = Object.entries(fileTypeCounts);
-
-                          if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          return (
-                            <div className="flex flex-col gap-1">
-                              {displayableFiles.map(([fileType, count]) => {
-                                const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                return (
-                                  <div key={fileType} className="text-sm">
-                                    <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                    {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                  </div>
-                                );
-                              })}
-                              {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                <div key={fileType} className="text-sm">
-                                  <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
+                        <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                       <td className="align-top">
-                        {renderRelatedFileCounts(match._source)}
+                        <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                     </tr>
                     {viewRawData &&
@@ -1342,9 +1313,10 @@ export const Search: React.FC<{ data: any }> = ({
                       <td className="align-top">
                         <b>{match._source._osuid}</b>
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                        {match._source.nSections != null && <><br/><b>Sections:</b> {numeral(match._source.nSections).format(0)}</>}
-                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                        {match._source.nSections != null && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'sections')}><b>Sections:</b> {numeral(match._source.nSections).format(0)}</CountLink></>}
+                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <td className="align-top">
@@ -1371,58 +1343,10 @@ export const Search: React.FC<{ data: any }> = ({
                         />
                       </td>
                       <td className="align-top">
-                        {(() => {
-                          const files = match._source._files || [];
-                          const moratoriumFiles = match._source._moratorium_files || [];
-
-                          if (files.length === 0 && moratoriumFiles.length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          // Group files by type and count them
-                          const fileTypeCounts: { [key: string]: number } = {};
-                          const moratoriumFileCounts: { [key: string]: number } = {};
-
-                          files.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          moratoriumFiles.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          const displayableFiles = Object.entries(fileTypeCounts);
-
-                          if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          return (
-                            <div className="flex flex-col gap-1">
-                              {displayableFiles.map(([fileType, count]) => {
-                                const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                return (
-                                  <div key={fileType} className="text-sm">
-                                    <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                    {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                  </div>
-                                );
-                              })}
-                              {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                <div key={fileType} className="text-sm">
-                                  <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
+                        <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                       <td className="align-top">
-                        {renderRelatedFileCounts(match._source)}
+                        <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                     </tr>
                     { viewRawData &&
@@ -1516,9 +1440,10 @@ export const Search: React.FC<{ data: any }> = ({
                       <td className="align-top">
                         <b>{match._source._osuid}</b>
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                        {match._source.nSections != null && <><br/><b>Sections:</b> {numeral(match._source.nSections).format(0)}</>}
-                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                        {match._source.nSections != null && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'sections')}><b>Sections:</b> {numeral(match._source.nSections).format(0)}</CountLink></>}
+                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <td className="align-top">
@@ -1544,58 +1469,10 @@ export const Search: React.FC<{ data: any }> = ({
                         />
                       </td>
                       <td className="align-top">
-                        {(() => {
-                          const files = match._source._files || [];
-                          const moratoriumFiles = match._source._moratorium_files || [];
-
-                          if (files.length === 0 && moratoriumFiles.length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          // Group files by type and count them
-                          const fileTypeCounts: { [key: string]: number } = {};
-                          const moratoriumFileCounts: { [key: string]: number } = {};
-
-                          files.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          moratoriumFiles.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          const displayableFiles = Object.entries(fileTypeCounts);
-
-                          if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          return (
-                            <div className="flex flex-col gap-1">
-                              {displayableFiles.map(([fileType, count]) => {
-                                const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                return (
-                                  <div key={fileType} className="text-sm">
-                                    <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                    {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                  </div>
-                                );
-                              })}
-                              {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                <div key={fileType} className="text-sm">
-                                  <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
+                        <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                       <td className="align-top">
-                        {renderRelatedFileCounts(match._source)}
+                        <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                     </tr>
                     { viewRawData &&
@@ -1671,64 +1548,17 @@ export const Search: React.FC<{ data: any }> = ({
                           <td className="align-top">
                             <b>{match._source._osuid}</b>
                             {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                            {match._source.nSections != null && <><br /><b>Sections:</b> {numeral(match._source.nSections).format(0)}</>}
-                            {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                            {match._source.nSections != null && <><br /><CountLink onClick={() => openLandingModal(match._source._osuid, 'sections')}><b>Sections:</b> {numeral(match._source.nSections).format(0)}</CountLink></>}
+                            {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                             {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                           </td>
                           <td className="align-top">
-                            {(() => {
-                              const files = match._source._files || [];
-                              const moratoriumFiles = match._source._moratorium_files || [];
-
-                              if (files.length === 0 && moratoriumFiles.length === 0) {
-                                return <span className="text-gray-500 text-sm">No files</span>;
-                              }
-
-                              // Group files by type and count them
-                              const fileTypeCounts: { [key: string]: number } = {};
-                              const moratoriumFileCounts: { [key: string]: number } = {};
-
-                              files.forEach((file: any) => {
-                                if (hasFileTypeLabel(file.type)) {
-                                  fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                                }
-                              });
-
-                              moratoriumFiles.forEach((file: any) => {
-                                if (hasFileTypeLabel(file.type)) {
-                                  moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                                }
-                              });
-
-                              const displayableFiles = Object.entries(fileTypeCounts);
-
-                              if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                                return <span className="text-gray-500 text-sm">No files</span>;
-                              }
-
-                              return (
-                                <div className="flex flex-col gap-1">
-                                  {displayableFiles.map(([fileType, count]) => {
-                                    const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                    return (
-                                      <div key={fileType} className="text-sm">
-                                        <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                        {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                      </div>
-                                    );
-                                  })}
-                                  {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                    <div key={fileType} className="text-sm">
-                                      <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                    </div>
-                                  ))}
-                                </div>
-                              );
-                            })()}
+                            <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                           </td>
                           <td className="align-top">
-                            {renderRelatedFileCounts(match._source)}
+                            <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                           </td>
                         </tr>
                         {viewRawData &&
@@ -1812,8 +1642,9 @@ export const Search: React.FC<{ data: any }> = ({
                       <td className="align-top">
                         <b>{match._source._osuid}</b>
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <td className="align-top">
@@ -1824,58 +1655,10 @@ export const Search: React.FC<{ data: any }> = ({
                         <CollectionMapThumbnail locations={match._source._locations} lat={match._source.latitudeStart || match._source.latitudeEnd} lon={match._source.longitudeStart || match._source.longitudeEnd} />
                       </td>
                       <td className="align-top">
-                        {(() => {
-                          const files = match._source._files || [];
-                          const moratoriumFiles = match._source._moratorium_files || [];
-
-                          if (files.length === 0 && moratoriumFiles.length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          // Group files by type and count them
-                          const fileTypeCounts: { [key: string]: number } = {};
-                          const moratoriumFileCounts: { [key: string]: number } = {};
-
-                          files.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          moratoriumFiles.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          const displayableFiles = Object.entries(fileTypeCounts);
-
-                          if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          return (
-                            <div className="flex flex-col gap-1">
-                              {displayableFiles.map(([fileType, count]) => {
-                                const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                return (
-                                  <div key={fileType} className="text-sm">
-                                    <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                    {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                  </div>
-                                );
-                              })}
-                              {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                <div key={fileType} className="text-sm">
-                                  <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
+                        <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                       <td className="align-top">
-                        {renderRelatedFileCounts(match._source)}
+                        <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                     </tr>
                     { viewRawData &&
@@ -1938,6 +1721,7 @@ export const Search: React.FC<{ data: any }> = ({
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
                         {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <td className="align-top">
@@ -2045,8 +1829,9 @@ export const Search: React.FC<{ data: any }> = ({
                       <td className="align-top">
                         <b>{match._source._osuid}</b>
                         {match._source.collection && <><br/><span className="font-normal" title={getCollectionLabel(match._source.collection)}>{match._source.collection}</span></>}
-                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</>}
+                        {SHOW_PUBLICATIONS && match._source._publications?.length > 0 && <><br/><CountLink onClick={() => openLandingModal(match._source._osuid, 'details')}><b>Publications:</b> {numeral(match._source._publications.length).format(0)}</CountLink></>}
                         {match._source._moratorium && <div><span className="badge btn-primary badge-tag">Moratorium</span></div>}
+                        <IgsnBadges doc={match._source} onMore={() => openLandingModal(match._source._osuid, 'details')} />
                         <DataIssueBadges doc={match._source} />
                       </td>
                       <DateTimeCell source={match._source} />
@@ -2070,58 +1855,10 @@ export const Search: React.FC<{ data: any }> = ({
                         />
                       </td>
                       <td className="align-top">
-                        {(() => {
-                          const files = match._source._files || [];
-                          const moratoriumFiles = match._source._moratorium_files || [];
-
-                          if (files.length === 0 && moratoriumFiles.length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          // Group files by type and count them
-                          const fileTypeCounts: { [key: string]: number } = {};
-                          const moratoriumFileCounts: { [key: string]: number } = {};
-
-                          files.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              fileTypeCounts[file.type] = (fileTypeCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          moratoriumFiles.forEach((file: any) => {
-                            if (hasFileTypeLabel(file.type)) {
-                              moratoriumFileCounts[file.type] = (moratoriumFileCounts[file.type] || 0) + 1;
-                            }
-                          });
-
-                          const displayableFiles = Object.entries(fileTypeCounts);
-
-                          if (displayableFiles.length === 0 && Object.keys(moratoriumFileCounts).length === 0) {
-                            return <span className="text-gray-500 text-sm">No files</span>;
-                          }
-
-                          return (
-                            <div className="flex flex-col gap-1">
-                              {displayableFiles.map(([fileType, count]) => {
-                                const moratoriumCount = moratoriumFileCounts[fileType] || 0;
-                                return (
-                                  <div key={fileType} className="text-sm">
-                                    <span className="font-bold">{getFileTypeLabel(fileType)}:</span> {count}
-                                    {moratoriumCount > 0 && <span className="text-gray-500"> ({moratoriumCount})</span>}
-                                  </div>
-                                );
-                              })}
-                              {Object.entries(moratoriumFileCounts).filter(([type]) => !fileTypeCounts[type]).map(([fileType, count]) => (
-                                <div key={fileType} className="text-sm">
-                                  <span className="font-bold">{getFileTypeLabel(fileType)}:</span> <span className="text-gray-500">({count})</span>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
+                        <FileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                       <td className="align-top">
-                        {renderRelatedFileCounts(match._source)}
+                        <RelatedFileCounts source={match._source} onOpenTab={(tab) => openLandingModal(match._source._osuid, tab)} />
                       </td>
                     </tr>
                     { viewRawData &&
@@ -2492,9 +2229,46 @@ export const Search: React.FC<{ data: any }> = ({
         </div>
       </Container>
 
+      {/* Full screen map: over the site header; a record clicked on it opens
+          the landing page modal above it. No click-outside close, since a map
+          drag that ends outside the map would trigger it. Both modals are
+          portalled to the body: the layout's .drawer-content (z-index: 0) is a
+          stacking context below .drawer-side, which holds the mobile header. */}
+      {showMap && mapFullscreen && createPortal(
+        <div className="fixed inset-0 z-[60] p-2 sm:p-4 bg-black/40 backdrop-blur-sm prose max-w-none">
+          <div className="w-full h-full flex gap-4 p-4 rounded-2xl shadow-2xl bg-base-100 overflow-hidden">
+            {showFilters && (
+              <div className="w-[320px] flex-shrink-0 flex flex-col gap-4 overflow-y-auto overscroll-contain">
+                {filterPanel}
+              </div>
+            )}
+            <div className="flex-1 min-w-0 flex flex-col">
+              {/* The search beside the tabs, its bottom edge level with their
+                  underline; on its own row below them when that's too narrow. */}
+              <div className="flex flex-wrap items-end gap-x-4 gap-y-2 mb-2">
+                <div className="tabs flex-nowrap whitespace-nowrap flex-shrink-0 px-0">
+                  {filtersTab}
+                  <div className="tab tab-lg tab-bordered tab-active text-primary px-0">
+                    <Icon name="LuMap" size="xs" className="mr-1" />
+                    <b>Maps</b>
+                  </div>
+                </div>
+                <div className="input-group flex flex-1 min-w-[16rem]">
+                  {searchField}
+                </div>
+              </div>
+              <div className="flex-1 min-h-0">
+                {searchMap}
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+
       {/* Landing Page Modal - Redesigned */}
-      {showLandingModal && (
-        <div className="fixed inset-0 z-50 overflow-hidden" onClick={closeLandingModal}>
+      {showLandingModal && createPortal(
+        <div className="fixed inset-0 z-[70] overflow-hidden text-gray-800" onClick={closeLandingModal}>
           {/* Backdrop with blur */}
           <div className="absolute inset-0 bg-black/40 backdrop-blur-sm transition-opacity"></div>
 
@@ -2543,10 +2317,12 @@ export const Search: React.FC<{ data: any }> = ({
                   <LandingPage
                     data={{}}
                     osuId={osuId}
+                    tab={osuTab}
                     compact
                     onDocumentLoaded={(doc) => setCurrentDoc(doc)}
-                    onNavigateToChild={(childOsuId) => {
+                    onNavigateToChild={(childOsuId, tab) => {
                       setOsuId(childOsuId);
+                      setOsuTab(tab);
                     }}
                     onFilter={applyDetailFilter}
                   />
@@ -2580,7 +2356,8 @@ export const Search: React.FC<{ data: any }> = ({
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </Section>
   );

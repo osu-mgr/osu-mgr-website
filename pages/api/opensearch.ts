@@ -1,6 +1,5 @@
 import { NextApiRequest, NextApiResponse } from 'next';
 import { Client } from '@opensearch-project/opensearch';
-import { r2rCruiseLinks } from '../../components/search/search-data';
 
 const client: Client = new Client({
   node: process.env.OS_NODE,
@@ -11,6 +10,8 @@ const index = 'osu-mgr-ldeo-test1';
 // components/search/search-data.ts): prod neither filters, matches nor
 // suggests them.
 const showPublications = !isProd;
+// Registered IGSN links likewise (SHOW_IGSNS).
+const showIgsns = !isProd;
 
 // Records the pipeline flagged with data-quality errors (e.g. "Not in any
 // metadata sheet") are only surfaced on non-prod deployments, where the
@@ -33,19 +34,16 @@ function dataIssuesFilter(search: any): any | null {
   return { bool: { should, minimum_should_match: 1 } };
 }
 
-// "Links" filter: records with a link to outside data. R2R links are keyed by
-// cruise OSU ID (see r2rCruiseLinks) and apply to every record from that cruise,
-// which children store without the "OSU-" prefix in `cruise`.
-const R2R_CRUISES = Object.keys(r2rCruiseLinks);
+// "Links" filter: records with a link to outside data. The pipeline puts a
+// cruise's R2R links (r2rLinks) on the cruise and every record from it, and
+// registered IGSNs (igsnLinks) on the exact record they identify.
 const LINK_QUERIES: { [link: string]: any } = {
-  r2r: { bool: { should: [
-    { terms: { '_osuid.keyword': R2R_CRUISES } },
-    { terms: { 'cruise.keyword': R2R_CRUISES.map(id => id.replace(/^OSU-/, '')) } },
-  ], minimum_should_match: 1 } },
+  r2r: { exists: { field: 'r2rLinks' } },
+  ...(showIgsns ? { igsn: { exists: { field: 'igsnLinks.igsn' } } } : {}),
   ...(showPublications ? { publication: { exists: { field: '_publications.doi' } } } : {}),
 };
 
-// Links filter: r2r | publication, combined with the Links AND/OR logic.
+// Links filter: r2r | igsn | publication, combined with the Links AND/OR logic.
 function linksFilter(search: any): any | null {
   const links: string[] = (search?.filters?.links || []).filter((l: string) => LINK_QUERIES[l]);
   if (links.length === 0) return null;
@@ -219,6 +217,8 @@ function buildShould(searchString: string) {
   ];
 }
 
+const SUGGEST_HIDDEN_TYPES = ['sectionHalf', 'coreSample', 'sectionSample', 'diveSubsample'];
+
 // Search-as-you-type suggestions for the search bar: matching OSU IDs, RV names
 // and publications (citation text or DOI). Publications are flattened out of the
 // matching docs and re-checked so only the publication that matched is suggested.
@@ -236,7 +236,11 @@ async function suggest(q: string) {
       _source: ['_osuid', '_docType'],
       // Any substring of the ID matches; IDs starting with the text (with or
       // without the "OSU-" prefix) rank first.
-      query: guardQuery({ bool: { minimum_should_match: 1, should: [
+      // Section halves, section samples and rock subsamples are never shown as
+      // records (opening one opens its parent), so they are not suggested.
+      query: guardQuery({ bool: { minimum_should_match: 1, must_not: [
+        { terms: { '_docType.keyword': SUGGEST_HIDDEN_TYPES } },
+      ], should: [
         { constant_score: { boost: 3, filter: { prefix: { '_osuid.keyword': { value: upper } } } } },
         { constant_score: { boost: 2, filter: { prefix: { '_osuid.keyword': { value: `LDCR-${upper}` } } } } },
         { constant_score: { boost: 1, filter: { match: { '_osuid.substring': { query: lower, operator: 'and', analyzer: 'whitespace' } } } } },
