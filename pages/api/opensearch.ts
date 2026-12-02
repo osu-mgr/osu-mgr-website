@@ -5,7 +5,8 @@ const client: Client = new Client({
   node: process.env.OS_NODE,
 });
 const isProd = process.env.NEXT_PUBLIC_TINA_BRANCH === 'prod';
-const index = 'osu-mgr-ldeo-test1';
+// Alias; ldeo_pipeline.py --promote points it at the latest build.
+const index = 'osu-mgr-ldeo';
 // Publications are non-prod only for now (see SHOW_PUBLICATIONS in
 // components/search/search-data.ts): prod neither filters, matches nor
 // suggests them.

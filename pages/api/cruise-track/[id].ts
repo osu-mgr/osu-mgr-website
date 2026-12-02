@@ -11,7 +11,8 @@ import { MapPoint, toMapPoint } from '../../../components/search/map-points';
 // with longitudes kept continuous along each line; cached by the CDN.
 const client: Client = new Client({ node: process.env.OS_NODE });
 const isProd = process.env.NEXT_PUBLIC_TINA_BRANCH === 'prod';
-const index = 'osu-mgr-ldeo-test1';
+// Alias; ldeo_pipeline.py --promote points it at the latest build.
+const index = 'osu-mgr-ldeo';
 
 const R2R_TRACKS = 'https://service.rvdata.us/api/nav_tracks/?cruise_id=';
 const NCEI_TRACKLINES = 'https://gis.ngdc.noaa.gov/arcgis/rest/services/web_mercator/trackline_combined_dynamic/MapServer/0/query';
